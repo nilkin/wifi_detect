@@ -5,6 +5,33 @@ Adamın yerini və sayını müəyyən etmir.
 
 Simulyasiya: https://nilkin.github.io/wifi_detect/
 
+## Otaq radarı
+
+https://nilkin.github.io/wifi_detect/radar.html
+
+Otaqda hərəkət edənlərin yerini, istiqamətini və sürətini planda göstərir. Radar qoşulmayanda
+simulyasiya işləyir. Real ölçmə üçün **HLK-LD2450** radar modulu və **ESP32** lövhəsi lazımdır.
+
+1. Modulu ESP32-yə qoş:
+
+   | LD2450 | ESP32 (WROOM-32) |
+   |---|---|
+   | 5V | 5V (VIN) |
+   | GND | GND |
+   | TX | GPIO16 |
+   | RX | GPIO17 |
+
+2. Arduino IDE-də `firmware/ld2450_bridge/ld2450_bridge.ino` faylını lövhəyə yüklə, sonra
+   Serial Monitor-u bağla.
+3. ESP32 kompüterə qoşulu qalsın. Radar səhifəsini kompüterdə **Chrome** və ya **Edge** ilə aç,
+   "Radarı qoş (USB)" bas və portu seç.
+4. "Planı redaktə et" ilə divarları çək, radarı öz yerinə apar və istiqamətini düzəlt.
+   Sağa gedəndə nöqtə sola gedirsə, "Sol və sağı çevir" seç.
+
+Modulu 1–1.5 m hündürlükdə, **qısa tərəfi üstündə**, otağın ortasına baxan vəziyyətdə qoy.
+Məhdudiyyətlər: eyni anda ən çox 3 obyekt, təxminən 6 m, divar arxası görünmür, tərpənməyən
+adam itə bilər, adam və heyvan ayırd edilmir. Təhlükəsizlik sistemi kimi istifadə etmə.
+
 ## Android telefonda real ölçmə
 
 Brauzer WiFi siqnalını oxuya bilmir, ona görə proqram Termux-da işləyir.

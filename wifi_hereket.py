@@ -239,6 +239,7 @@ li{padding:7px 0;border-bottom:1px solid var(--line);font-variant-numeric:tabula
 <h2 id="span">Siqnal gücü, son 30 saniyə</h2>
 <canvas id="chart" role="img" aria-label="Siqnal gücü qrafiki"></canvas>
 <h2>Son hərəkətlər</h2><ul id="log"><li>Hələ hərəkət qeydə alınmayıb</li></ul>
+<p style="margin-top:24px"><a href="radar.html" style="color:var(--still)">Otaq radarı: kimin hara getdiyini planda göstərir</a></p>
 </main><script>
 const $=id=>document.getElementById(id),points=[],events=[];
 let phone=false,size=300,need=50;
@@ -465,6 +466,15 @@ def make_handler(app):
         def do_GET(self):
             if self.path == "/":
                 return self.reply(200, PAGE.encode(), "text/html")
+            if self.path == "/radar.html":
+                try:
+                    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "radar.html"), "rb") as f:
+                        return self.reply(200, f.read(), "text/html")
+                except OSError:  # proqram tək fayl kimi yüklənibsə
+                    self.send_response(302)
+                    self.send_header("Location", "https://nilkin.github.io/wifi_detect/radar.html")
+                    self.end_headers()
+                    return
             if self.path != "/events":
                 return self.reply(404)
             self.send_response(200)

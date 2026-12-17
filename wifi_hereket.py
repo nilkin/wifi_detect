@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""WiFi siqnalına (RSSI) əsasən təxmini hərəkət göstəricisi. Linux üçün.
+"""WiFi siqnalına (RSSI) əsasən təxmini hərəkət göstəricisi. Linux və Android (Termux) üçün.
 
   python3 wifi_hereket.py           real WiFi siqnalı
   python3 wifi_hereket.py --demo    simulyasiya (WiFi lazım deyil)
@@ -28,6 +28,11 @@ WINDOW = 2 * HZ        # dəyişkənlik son 2 saniyəyə görə hesablanır
 CALIBRATION = 15 * HZ  # kalibrasiya 15 saniyə çəkir
 MAX_THRESHOLD = 2.0    # dB; hədd bundan yüksək çıxırsa, kalibrasiya vaxtı hərəkət olub
 HOLD = 1.5             # hərəkət bitəndən sonra göstəricinin saxlanması, saniyə
+
+# Android siqnal gücünü təxminən 3 saniyədən bir yeniləyir, ona görə ölçmə yavaş,
+# pəncərələr uzundur: 15 saniyəlik dəyişkənlik, 60 saniyəlik kalibrasiya
+ANDROID = {"hz": 1, "window": 15, "calibration": 60, "hold": 4}
+TERMUX = "termux-wifi-connectioninfo"
 
 
 def find_interface():
@@ -67,6 +72,23 @@ def parse_proc(text, iface):
     return None
 
 
+def parse_termux(text):
+    try:
+        value = json.loads(text).get("rssi")
+    except (ValueError, AttributeError):
+        return None
+    # WiFi qoşulu olmayanda Android -127 qaytarır
+    return float(value) if isinstance(value, (int, float)) and -100 < value < 0 else None
+
+
+def read_android():
+    try:
+        return parse_termux(subprocess.run([TERMUX], capture_output=True, text=True,
+                                           stdin=subprocess.DEVNULL, timeout=5).stdout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
 def read_rssi(iface):
     if shutil.which("iw"):
         try:
@@ -103,12 +125,13 @@ def demo_rssi(t):
 
 
 class Detector:
-    def __init__(self):
-        self.values = deque(maxlen=WINDOW)
+    def __init__(self, window=WINDOW, calibration=CALIBRATION, hold=HOLD):
+        self.window, self.calibration, self.hold = window, calibration, hold
+        self.values = deque(maxlen=window)
         self.recalibrate()
 
     def recalibrate(self):
-        self.samples = deque(maxlen=CALIBRATION)
+        self.samples = deque(maxlen=self.calibration)
         self.threshold = None
         self.last_motion = -1e9
 
@@ -118,30 +141,34 @@ class Detector:
         if self.threshold is None:
             self.samples.append(spread)
             noisy = False
-            if len(self.samples) >= CALIBRATION:
+            if len(self.samples) >= self.calibration:
                 # İlk pəncərə dolana qədər olan dəyərlər etibarlı deyil
-                quiet = list(self.samples)[WINDOW:]
+                quiet = list(self.samples)[self.window:]
                 threshold = max(
                     statistics.mean(quiet) + 4 * statistics.pstdev(quiet),
                     statistics.mean(quiet) * 1.6, 0.6)
                 # Hədd çox yüksəkdirsə qəbul etmirik: köhnə ölçmələr növbə ilə
-                # silinir və son 15 saniyə sakit olanda kalibrasiya bitir
+                # silinir və son ölçmələr sakit olanda kalibrasiya bitir
                 noisy = threshold > MAX_THRESHOLD
                 if not noisy:
                     self.threshold = threshold
             return {"state": "calibrating", "level": 0, "noisy": noisy,
-                    "progress": round(len(self.samples) / CALIBRATION, 2)}
+                    "progress": round(len(self.samples) / self.calibration, 2)}
         if spread > self.threshold:
             self.last_motion = now
-        return {"state": "motion" if now - self.last_motion < HOLD else "still",
+        return {"state": "motion" if now - self.last_motion < self.hold else "still",
                 # 50 = hədd, 100 = həddin iki misli və ya çox
                 "level": round(min(100, 50 * spread / self.threshold))}
 
 
 class App:
-    def __init__(self, iface, demo):
-        self.iface, self.demo = iface, demo
-        self.detector = Detector()
+    def __init__(self, iface, demo, android=False):
+        self.iface, self.demo, self.android = iface, demo, android
+        self.hz = ANDROID["hz"] if android else HZ
+        self.detector = Detector(ANDROID["window"], ANDROID["calibration"],
+                                 ANDROID["hold"]) if android else Detector()
+        self.info = {"demo": demo, "phone": android, "hz": self.hz,
+                     "calibration": round(self.detector.calibration / self.hz)}
         self.lock = threading.Lock()
         self.latest = {"seq": 0, "state": "waiting"}
         self.start = time.monotonic()
@@ -155,7 +182,10 @@ class App:
         seq, due = 0, time.monotonic()
         while True:
             now = time.monotonic()
-            rssi = demo_rssi(now - self.start) if self.demo else read_rssi(self.iface)
+            if self.demo:
+                rssi = demo_rssi(now - self.start)
+            else:
+                rssi = read_android() if self.android else read_rssi(self.iface)
             seq += 1
             with self.lock:
                 if rssi is None:
@@ -163,8 +193,8 @@ class App:
                 else:
                     result = self.detector.add(rssi, now)
                     result["rssi"] = round(rssi, 1)
-                self.latest = {"seq": seq, "time": time.time(), "demo": self.demo, **result}
-            due = max(due + 1 / HZ, time.monotonic())
+                self.latest = {"seq": seq, "time": time.time(), **self.info, **result}
+            due = max(due + 1 / self.hz, time.monotonic())
             time.sleep(max(0, due - time.monotonic()) or 0.001)
 
 
@@ -206,11 +236,13 @@ li{padding:7px 0;border-bottom:1px solid var(--line);font-variant-numeric:tabula
 <p id="hint"></p>
 <div id="survey" hidden><div class="tools"><button id="measure">Burada ölç</button><button id="forget">Ölçmələri sil</button></div><p id="mhint"></p></div>
 <ul id="tips" aria-live="polite"></ul>
-<h2>Siqnal gücü, son 30 saniyə</h2>
+<h2 id="span">Siqnal gücü, son 30 saniyə</h2>
 <canvas id="chart" role="img" aria-label="Siqnal gücü qrafiki"></canvas>
 <h2>Son hərəkətlər</h2><ul id="log"><li>Hələ hərəkət qeydə alınmayıb</li></ul>
 </main><script>
 const $=id=>document.getElementById(id),points=[],events=[];
+let phone=false,size=300,need=50;
+const dev=(pc,ph)=>phone?ph:pc;
 let last={},shown=0,current=null,phase=0;
 const calm=matchMedia('(prefers-reduced-motion: reduce)').matches;
 const color=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
@@ -221,16 +253,17 @@ function set(id,t){if($(id).textContent!==t)$(id).textContent=t}
 function renderLog(){const ul=$('log');ul.replaceChildren();
  for(const e of events.slice(0,12)){const li=document.createElement('li');
   li.textContent=new Date(e.start*1000).toLocaleTimeString('az-AZ',{hour12:false})+' · '+(e.end?Math.max(1,Math.round(e.end-e.start))+' saniyə':'davam edir');ul.append(li)}}
-function update(d){const first=last.demo!==d.demo;last=d;if(first)tools();sample(d);$('demo').hidden=!d.demo;
+function update(d){const first=last.demo!==d.demo;last=d;
+ if(first){phone=!!d.phone;if(d.hz<5){size=120*d.hz;need=15*d.hz;set('span','Siqnal gücü, son 2 dəqiqə')}tools()}sample(d);$('demo').hidden=!d.demo;
  const s=d.state,r=d.rssi===undefined?'':'Siqnal '+d.rssi+' dBm';
- if(s==='calibrating'&&d.noisy){set('status','Kalibrasiya bitmir: siqnal çox dəyişir');set('detail','Təxminən 15 saniyə evdə hərəkət etmə, özü davam edəcək')}
+ if(s==='calibrating'&&d.noisy){set('status','Kalibrasiya bitmir: siqnal çox dəyişir');set('detail','Təxminən '+d.calibration+' saniyə evdə hərəkət etmə, özü davam edəcək')}
  else if(s==='calibrating'){set('status','Kalibrasiya: '+Math.round(d.progress*100)+'%');set('detail','Bitənə qədər evdə hərəkət etmə')}
  else if(s==='motion'){set('status','Hərəkət var');set('detail',r)}
  else if(s==='still'){set('status','Sakitdir');set('detail',r)}
- else if(s==='nosignal'){set('status','WiFi siqnalı oxunmur');set('detail','Kompüterin WiFi-a qoşulu olduğunu yoxla')}
+ else if(s==='nosignal'){set('status','WiFi siqnalı oxunmur');set('detail',dev('Kompüterin','Telefonun')+' WiFi-a qoşulu olduğunu yoxla')}
  if(s==='motion'&&!current){current={start:d.time};events.unshift(current);renderLog()}
  if(s!=='motion'&&current){current.end=d.time;current=null;renderLog()}
- if(d.rssi!==undefined){points.push({v:d.rssi,m:s==='motion'});if(points.length>300)points.shift()}}
+ if(d.rssi!==undefined){points.push({v:d.rssi,m:s==='motion'});if(points.length>size)points.shift()}}
 // Plan metrlə saxlanır: 16 x 10 m sahə, 0.25 m addım. Yalnız bu brauzerdə qalır.
 const PW=16,PH=10,STEP=.25,KEY='wifi-plan';
 let plan={walls:[],router:[3,5],pc:[13,5],points:[],no:[]},measuring=null,sugs=[],note='',history=[],editing=false,erasing=false,drag=null,hover=-1;
@@ -261,20 +294,21 @@ function suggest(plan,demo){const[rx,ry]=plan.router;
  return{ready:true,list}}
 function survey(){const res=suggest(plan,last.demo),n=plan.points.filter(p=>!!p[3]===!!last.demo).length;sugs=res.list;
  $('survey').hidden=!editing;$('measure').disabled=!!measuring;$('forget').disabled=!plan.points.length||!!measuring;
- set('measure',measuring?'Ölçülür: '+Math.round(measuring.v.length*2)+'%':'Burada ölç');
- set('mhint',(note?note+' ':'')+(measuring?'Laptopu tərpətmə.':!res.ready?'Divar təklifi üçün: routerlə eyni otaqda, 1–3 metr aralıda dur, planda kompüteri həmin yerə qoy və “Burada ölç” bas.'
-  :n<3?'İndi laptopu başqa otaqlara apar, hər dəfə planda yerini dəyiş və ölç.':sugs.length?'':'Hələ divara oxşar itki görünmür. Daha çox nöqtədə ölç.')
+ set('measure',measuring?'Ölçülür: '+Math.round(measuring.v.length/need*100)+'%':'Burada ölç');
+ set('mhint',(note?note+' ':'')+(measuring?dev('Laptopu','Telefonu')+' tərpətmə.':!res.ready?'Divar təklifi üçün: routerlə eyni otaqda, 1–3 metr aralıda dur, planda '+dev('kompüteri','telefonu')+' həmin yerə qoy və “Burada ölç” bas.'
+  :n<3?'İndi '+dev('laptopu','telefonu')+' başqa otaqlara apar, hər dəfə planda yerini dəyiş və ölç.':sugs.length?'':'Hələ divara oxşar itki görünmür. Daha çox nöqtədə ölç.')
   +(last.demo?' Simulyasiyada gizli nümunə divar planın tam ortasındadır.':''));
  $('tips').replaceChildren(...sugs.map((q,i)=>{const li=document.createElement('li');
   li.append((i+1)+'. Burada divar ola bilər: routerdən '+q.lo.toFixed(1)+'–'+q.p.d.toFixed(1)+' m aralıda siqnal gözləniləndən '+Math.round(q.extra)+' dB çox zəifləyir. Səhv ola bilər, özün yoxla.');
+  const box=document.createElement('span');box.style.whiteSpace='nowrap';li.append(box);
   for(const[t,yes]of[['Divardır',true],['Deyil',false]]){const b=document.createElement('button');b.textContent=t;b.setAttribute('aria-label',t+', təklif '+(i+1));
-   b.onclick=()=>{cancel();remember();if(yes)plan.walls.push(q.wall);else plan.no.push([q.p.x,q.p.y]);save();tools()};li.append(b)}return li}))}
+   b.onclick=()=>{cancel();remember();if(yes)plan.walls.push(q.wall);else plan.no.push([q.p.x,q.p.y]);save();tools()};box.append(b)}return li}))}
 function sample(d){if(!measuring||d.rssi===undefined)return;let v=d.rssi;
  if(d.demo){const[x,y]=measuring.at,[a,b]=plan.router;v=-40-20*Math.log10(Math.max(.5,Math.hypot(x-a,y-b)))-(crosses([a,b],[x,y],[PW/2,0,PW/2,PH])?9:0)+(d.rssi+52)}
  measuring.v.push(v);
- if(measuring.v.length>=50){const v=measuring.v.sort((a,b)=>a-b),[x,y]=measuring.at;stopMeasure('');remember();
+ if(measuring.v.length>=need){const v=measuring.v.sort((a,b)=>a-b),[x,y]=measuring.at;stopMeasure('');remember();
   const same=p=>p[0]===x&&p[1]===y;plan.points=plan.points.filter(p=>!same(p));plan.no=plan.no.filter(p=>!same(p));
-  plan.points.push([x,y,(v[24]+v[25])/2,d.demo?1:0]);save();tools()}else survey()}
+  plan.points.push([x,y,(v[need/2-.5|0]+v[need/2|0])/2,d.demo?1:0]);save();tools()}else survey()}
 function stopMeasure(t){if(measuring)clearTimeout(measuring.timer);measuring=null;note=t}
 function tools(){for(const id of['draw','erase','undo','clear'])$(id).hidden=!editing;
  $('edit').textContent=editing?'Hazırdır':'Planı redaktə et';$('edit').setAttribute('aria-pressed',editing);
@@ -282,8 +316,8 @@ function tools(){for(const id of['draw','erase','undo','clear'])$(id).hidden=!ed
  survey();
  $('undo').disabled=!history.length||!!measuring;$('clear').disabled=!plan.walls.length;
  $('scene').classList.toggle('edit',editing);$('scene').classList.toggle('erase',editing&&erasing);
- set('hint',!editing?'Dalğanın yayılması router və divarlara görə hesablanan təxmini modeldir. Hərəkət olanda bütün dalğa rəngini dəyişir: proqram hərəkəti tutur, adamın yerini bilmir. Ən çox router ilə kompüter arasındakı işıqlı zonadakı hərəkəti hiss edir.'
-  :erasing?'Silmək istədiyin divara kliklə.':'Divar üçün basıb sürüşdür. Routeri və kompüteri tutub öz yerinə apar. Bir xana 1 metrdir.')}
+ set('hint',!editing?'Dalğanın yayılması router və divarlara görə hesablanan təxmini modeldir. Hərəkət olanda bütün dalğa rəngini dəyişir: proqram hərəkəti tutur, adamın yerini bilmir. Ən çox router ilə '+dev('kompüter','telefon')+' arasındakı işıqlı zonadakı hərəkəti hiss edir.'
+  :erasing?'Silmək istədiyin divara kliklə.':'Divar üçün basıb sürüşdür. Routeri və '+dev('kompüteri','telefonu')+' tutub öz yerinə apar. Bir xana 1 metrdir.')}
 function at(e){const c=$('scene'),q=c.getBoundingClientRect(),x=(e.clientX-q.left-c.clientLeft)/c.clientWidth*PW,y=(e.clientY-q.top-c.clientTop)/c.clientHeight*PH;
  return[Math.min(PW,Math.max(0,x)),Math.min(PH,Math.max(0,y))]}
 const snap=p=>p.map(v=>Math.round(v/STEP)*STEP),reach=()=>16*PW/$('scene').clientWidth;
@@ -312,7 +346,7 @@ $('edit').onclick=()=>{cancel();stopMeasure('');editing=!editing;erasing=false;h
 $('draw').onclick=()=>{erasing=false;hover=-1;tools()};$('erase').onclick=()=>{erasing=true;tools()};
 $('undo').onclick=()=>{cancel();if(history.length){plan=JSON.parse(history.pop());hover=-1;save();tools()}};
 $('clear').onclick=()=>{cancel();remember();plan.walls=[];hover=-1;save();tools()};
-$('measure').onclick=()=>{cancel();measuring={at:[...plan.pc],v:[],timer:setTimeout(()=>{stopMeasure('Siqnal gəlmədi, ölçmə alınmadı.');tools()},15000)};note='';tools()};
+$('measure').onclick=()=>{cancel();measuring={at:[...plan.pc],v:[],timer:setTimeout(()=>{stopMeasure('Siqnal gəlmədi, ölçmə alınmadı.');tools()},Math.max(15,45/(last.hz||10))*1000)};note='';tools()};
 $('forget').onclick=()=>{cancel();remember();plan.points=[];plan.no=[];note='';save();tools()};
 tools();
 // Dalğanın yayılma modeli: məsafə ilə zəifləmə və hər divar üçün WALL_DB itki.
@@ -328,10 +362,13 @@ function strength(hits,d){let n=0;while(n<hits.length&&hits[n]<d)n++;return Math
 function waves(g,w,h,m,c,move){castRays();const[rx,ry]=plan.router,step=2*Math.PI/RAYS,
   far=Math.max(...[[0,0],[PW,0],[0,PH],[PW,PH]].map(p=>Math.hypot(p[0]-rx,p[1]-ry)));
  g.save();g.beginPath();g.rect(0,0,w,h);g.clip();g.translate(rx*m,ry*m);g.strokeStyle=c;g.lineCap='butt';
- for(let d=.35+(phase*.5)%.7;d<far;d+=.7)for(let i=0;i<RAYS;i++){const v=strength(rays[i],d);if(v<=.02)continue;
-  const a=i*step,bend=q=>move?d+Math.sin(q*9+phase*3+d*2)*shown*.0016*Math.min(1,d):d;
-  g.globalAlpha=v*v*.85;g.lineWidth=1+v*1.5;g.beginPath();
-  g.moveTo(Math.cos(a)*bend(a)*m,Math.sin(a)*bend(a)*m);g.lineTo(Math.cos(a+step)*bend(a+step)*m,Math.sin(a+step)*bend(a+step)*m);g.stroke()}
+ // Gücü eyni olan qonşu şüalar bir xətlə çəkilir, telefonda yüngül olsun
+ for(let d=.35+(phase*.5)%.7;d<far;d+=.7){let prev=-1;
+  const at=i=>{const q=i*step,e=move?d+Math.sin(q*9+phase*3+d*2)*shown*.0016*Math.min(1,d):d;return[Math.cos(q)*e*m,Math.sin(q)*e*m]};
+  for(let i=0;i<RAYS;i++){const v=strength(rays[i],d);
+   if(v!==prev){if(prev>.02)g.stroke();prev=v;if(v>.02){g.globalAlpha=v*v*.85;g.lineWidth=1+v*1.5;g.beginPath();g.moveTo(...at(i))}}
+   if(v>.02)g.lineTo(...at(i+1))}
+  if(prev>.02)g.stroke()}
  g.restore()}
 function scene(){const[g,w,h]=ctx(sc),m=w/PW,move=last.state==='motion',ink=color('--ink');
  shown+=((last.level||0)-shown)*.08;if(!calm)phase+=.05;
@@ -355,7 +392,7 @@ function scene(){const[g,w,h]=ctx(sc),m=w/PW,move=last.state==='motion',ink=colo
  g.font='14px system-ui,sans-serif';g.textAlign='center';
  const text=(t,x,y)=>{const z=g.measureText(t).width/2+4;x=Math.min(w-z,Math.max(z,x));
   g.lineWidth=4;g.lineJoin='round';g.strokeStyle=color('--bg');g.strokeText(t,x,y);g.fillStyle=ink;g.fillText(t,x,y)};
- for(const[[x,y],label]of[[R,'Router'],[K,'Kompüter']]){g.fillStyle=c;g.strokeStyle=color('--bg');g.lineWidth=3;
+ for(const[[x,y],label]of[[R,'Router'],[K,dev('Kompüter','Telefon')]]){g.fillStyle=c;g.strokeStyle=color('--bg');g.lineWidth=3;
   g.beginPath();g.arc(x,y,9,0,7);g.stroke();g.fill();text(label,x,y+30>h?y-16:y+27)}
  if(editing)for(const[x,y,v,sim]of plan.points){if(!!sim!==!!last.demo)continue;g.fillStyle=ink;g.beginPath();g.arc(x*m,y*m,4,0,7);g.fill();
   if(x!==plan.pc[0]||y!==plan.pc[1])text(Math.round(v)+'',x*m,y*m+20)}
@@ -364,9 +401,10 @@ function scene(){const[g,w,h]=ctx(sc),m=w/PW,move=last.state==='motion',ink=colo
   text(Math.hypot(c-a,d-b).toFixed(2)+' m',(a+c)/2*m,Math.max(16,(b+d)/2*m-12))}}
 function chart(){const[g,w,h]=ctx($('chart'));if(points.length<2)return;
  const v=points.map(p=>p.v);let lo=Math.min(...v),hi=Math.max(...v);const mid=(lo+hi)/2,half=Math.max(4,(hi-lo)/2+1);lo=mid-half;hi=mid+half;
- const X=i=>52+(w-52)*(i+300-points.length)/299,Y=q=>h-8-(q-lo)/(hi-lo)*(h-18);
+ const X=i=>52+(w-52)*(i+size-points.length)/(size-1),Y=q=>h-8-(q-lo)/(hi-lo)*(h-18);
  g.fillStyle=color('--soft');g.font='12px system-ui,sans-serif';g.fillText(hi.toFixed(0)+' dBm',0,14);g.fillText(lo.toFixed(0)+' dBm',0,h-8);
- g.lineWidth=2;for(let i=1;i<points.length;i++){g.strokeStyle=color(points[i].m?'--move':'--still');g.beginPath();g.moveTo(X(i-1),Y(v[i-1]));g.lineTo(X(i),Y(v[i]));g.stroke()}}
+ g.lineWidth=2;for(let i=1;i<points.length;){const k=points[i].m;g.strokeStyle=color(k?'--move':'--still');g.beginPath();g.moveTo(X(i-1),Y(v[i-1]));
+  for(;i<points.length&&points[i].m===k;i++)g.lineTo(X(i),Y(v[i]));g.stroke()}}
 function frame(){scene();chart();requestAnimationFrame(frame)}frame();
 // SOURCE-START
 $('cal').onclick=()=>fetch('/calibrate',{method:'POST'});
@@ -394,10 +432,13 @@ const gauss=s=>s*Math.sqrt(-2*Math.log(1-Math.random()))*Math.cos(2*Math.PI*Math
 function demoRssi(t){let v=-52+gauss(.35);
  if(t>20&&(t-20)%14<6)v+=2.6*Math.sin(t*5.1)+1.8*Math.sin(t*8.7)+gauss(.9);return v}
 const detector=new Detector();let began=performance.now()/1000;
-set('demo','Simulyasiya: bu, real siqnal deyil. Real ölçmə üçün proqramı öz kompüterində işə sal.');
+const mobile=/Android|iPhone|iPad/.test(navigator.userAgent),guide=document.createElement('a');
+guide.href='https://github.com/nilkin/wifi_detect#readme';guide.textContent='Necə?';guide.style.color='inherit';
+$('demo').replaceChildren('Simulyasiya: bu, real siqnal deyil. Brauzer WiFi siqnalını oxuya bilmir. '+(/iPhone|iPad/.test(navigator.userAgent)
+ ?'iPhone-da real ölçmə mümkün deyil, Android telefon və ya Linux kompüter lazımdır. ':'Real ölçmə üçün proqramı Android telefonda və ya Linux kompüterdə işə sal. '),guide);
 $('cal').onclick=()=>{detector.recalibrate();began=performance.now()/1000};
 setInterval(()=>{const now=performance.now()/1000,rssi=demoRssi(now-began);
- update({time:Date.now()/1000,demo:true,...detector.add(rssi,now),rssi:Math.round(rssi*10)/10})},1000/CFG.hz);
+ update({time:Date.now()/1000,demo:true,phone:mobile,hz:CFG.hz,calibration:CFG.calibration/CFG.hz,...detector.add(rssi,now),rssi:Math.round(rssi*10)/10})},1000/CFG.hz);
 """
 
 
@@ -477,7 +518,14 @@ def main():
         return
 
     iface, ping = args.iface, None
-    if not args.demo:
+    android = not args.demo and not iface and shutil.which(TERMUX) is not None
+    if android:
+        print("Android: siqnal yoxlanır...", flush=True)
+        if read_android() is None:
+            sys.exit("Siqnal oxunmur. WiFi-a qoşul, Termux:API tətbiqini quraşdır və ona icazə ver.")
+    elif not args.demo:
+        if not iface and os.environ.get("TERMUX_VERSION"):
+            sys.exit("Əvvəl bunu işlət: pkg install termux-api (və Termux:API tətbiqini quraşdır)")
         iface = iface or find_interface()
         if not iface:
             sys.exit("WiFi kartı tapılmadı. Yoxlamaq üçün: python3 wifi_hereket.py --demo")
@@ -486,7 +534,7 @@ def main():
 
     stop_on_signals()
     try:
-        if not args.demo:
+        if not args.demo and not android:
             # Siqnal dəyəri yalnız paket gələndə yenilənir, ona görə routerə ping göndəririk
             gw = gateway(iface)
             if gw and shutil.which("ping"):
@@ -495,7 +543,7 @@ def main():
             else:
                 print("Qeyd: routerə ping göndərilmir, siqnal gec yenilənə bilər.")
             print(f"WiFi interfeysi: {iface}")
-        app = App(iface, args.demo)
+        app = App(iface, args.demo, android)
         server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(app))
         server.daemon_threads = True
         threading.Thread(target=app.run, daemon=True).start()

@@ -129,14 +129,15 @@ const clock=()=>performance.now()/1000;
 function set(id,t){if($(id).textContent!==t)$(id).textContent=t}
 function restart(){tracker=new Tracker();sim=new Simulation(plan.walls,plan.radar);lastStep=0;frames=[];log=[];renderLog()}
 
-function ingest(list){const now=clock(),dt=lastStep?Math.min(.3,Math.max(.02,now-lastStep)):.1;lastStep=now;frames.push(now);while(frames[0]<now-2)frames.shift();
+function ingest(list,now=clock()){const dt=lastStep?Math.min(.3,Math.max(.02,now-lastStep)):.1;lastStep=now;frames.push(now);while(frames[0]<now-2)frames.shift();
  tracker.step(list.map(d=>toWorld(plan.radar,d.x,d.y,source==='usb'&&plan.mirror)),dt,now);
  for(const e of tracker.events.splice(0)){const time=new Date().toLocaleTimeString('az-AZ',{hour12:false});
   log.unshift(e.type==='in'?`${time} · ${e.id} nömrəli obyekt göründü`:`${time} · ${e.id} nömrəli obyekt itdi, ${Math.max(1,Math.round(e.t-e.born))} saniyə izləndi`);log.length=Math.min(log.length,8);renderLog()}}
 function renderLog(){$('log').replaceChildren(...(log.length?log:['Hələ heç nə yoxdur']).map(t=>{const li=document.createElement('li');li.textContent=t;return li}))}
 let simTime=0;
-setInterval(()=>{const now=clock();if(source!=='sim'||editing){simTime=now;return}let dt=Math.min(1,now-(simTime||now));simTime=now;
- while(dt>0){sim.move(Math.min(.1,dt));dt-=.1}ingest(sim.measure())},100);
+setInterval(()=>{const now=clock();if(source!=='sim'||editing){simTime=now;return}if(!simTime||now-simTime>3)simTime=now-.1;
+ // Brauzer taymeri ləngitsə belə, hər 0.1 saniyə ayrıca hesablanır
+ while(now-simTime>=.095){simTime+=.1;sim.move(.1);ingest(sim.measure(),simTime)}},50);
 
 const shownTracks=()=>tracker.tracks.filter(k=>k.id).sort((a,b)=>a.id-b.id);
 function describe(k){const s=Math.hypot(k.vx,k.vy);if(s<.15)return'demək olar, dayanıb';const dx=k.x-plan.radar.x,dy=k.y-plan.radar.y,r=(dx*k.vx+dy*k.vy)/(Math.hypot(dx,dy)*s);
